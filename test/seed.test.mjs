@@ -23,6 +23,7 @@ it('adds upcoming events whose counts match their records', async () => {
     for (const group of await db.collection('groups').find({ demo: true }).toArray()) {
         expect(await db.collection('memberships').countDocuments({ groupId: group._id })).toBe(group.memberCount);
         expect(group.memberCount).toBeLessThanOrEqual(group.maxMembers);
+        expect(group.startDate < new Date().toISOString().slice(0, 10)).toBe(true);
         const sizes = await db.collection('events').find({ groupId: group._id }).toArray();
         for (const event of sizes) expect(event.goingCount).toBeLessThanOrEqual(group.memberCount);
     }

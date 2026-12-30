@@ -36,7 +36,8 @@ const buildDemo = (now = new Date()) => {
             location: spec.location,
             maxMembers: spec.max,
             memberCount: members.length,
-            startDate: dateIn(now, 180),
+            // The day the group was started, so it is always in the past.
+            startDate: dateIn(createdAt, 0),
             imageUrl: '',
             ownerUid: members[0].uid,
             createdBy: members[0].name,
