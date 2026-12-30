@@ -2,7 +2,7 @@ const { db, transaction } = require('../db');
 const { HttpError } = require('../errors');
 const { parseId } = require('./groups');
 const { ensureUser } = require('./userRecords');
-const { releaseGroupRsvps } = require('./events');
+const { releaseGroupRsvps, announceReleased } = require('./events');
 const { evict, publish } = require('../publish');
 
 const groups = () => db.collection('groups');
@@ -21,14 +21,12 @@ const findMember = async (groupId, uid, session) => {
     return membership;
 };
 
+// Returns the event places the person gave up.
 const removeMembership = async (membership, session) => {
     await memberships().deleteOne({ _id: membership._id }, { session });
     await groups().updateOne({ _id: membership.groupId }, { $inc: { memberCount: -1 } }, { session });
+    return releaseGroupRsvps(membership.groupId, membership.uid, session);
 };
-
-// A start date is a calendar day with no timezone, so allow for places behind UTC.
-const hasEnded = (day) =>
-    String(day || '9999').slice(0, 10) < new Date(Date.now() - 12 * 3600 * 1000).toISOString().slice(0, 10);
 
 const getMembership = async (user, id) => {
     const groupId = parseId(id);
@@ -37,12 +35,12 @@ const getMembership = async (user, id) => {
 };
 
 // Someone who is no longer a member loses the group's chats and event places.
-const dropFromGroup = async (groupId, uid) => {
+const dropFromGroup = async (groupId, uid, released) => {
     const events = await db.collection('events').find({ groupId }).toArray();
     const rooms = [`group:${groupId}`, ...events.map((event) => `event:${event._id}`)];
     evict(uid, rooms);
     publish(`user:${uid}`, 'membership:changed', { groupId: String(groupId) });
-    await releaseGroupRsvps(groupId, uid);
+    await announceReleased(released);
 };
 
 const join = async (user, id) => {
@@ -50,8 +48,7 @@ const join = async (user, id) => {
     await ensureUser(user);
     try {
         await transaction(async (session) => {
-            const group = await findGroup(groupId, session);
-            if (hasEnded(group.startDate)) throw new HttpError(409, 'This group is no longer active');
+            await findGroup(groupId, session);
 
             await memberships().insertOne(
                 { groupId, uid: user.uid, role: 'member', joinedAt: new Date() },
@@ -77,20 +74,22 @@ const join = async (user, id) => {
 
 const leave = async (user, id) => {
     const groupId = parseId(id);
+    let released;
     await transaction(async (session) => {
         const group = await findGroup(groupId, session);
         const membership = await findMember(groupId, user.uid, session);
         if (group.ownerUid === user.uid) {
             throw new HttpError(409, 'Transfer ownership or delete the group before leaving');
         }
-        await removeMembership(membership, session);
+        released = await removeMembership(membership, session);
     });
-    await dropFromGroup(groupId, user.uid);
+    await dropFromGroup(groupId, user.uid, released);
 };
 
 const removeMember = async (user, id, uid) => {
     const groupId = parseId(id);
     if (uid === user.uid) throw new HttpError(400, 'Use "Leave group" to remove yourself');
+    let released;
     await transaction(async (session) => {
         const group = await findGroup(groupId, session);
         const actor = await memberships().findOne({ groupId, uid: user.uid }, { session });
@@ -103,9 +102,9 @@ const removeMember = async (user, id, uid) => {
         if (!isOwner && target.role !== 'member') {
             throw new HttpError(403, 'Only the owner can remove a moderator');
         }
-        await removeMembership(target, session);
+        released = await removeMembership(target, session);
     });
-    await dropFromGroup(groupId, uid);
+    await dropFromGroup(groupId, uid, released);
 };
 
 const assertIsOwner = (group, user) => {

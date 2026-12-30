@@ -108,7 +108,7 @@ Routes marked 🔒 need a Firebase ID token: `Authorization: Bearer <token>`.
 - `POST /groups/:id/owner` 🔒 — Transfer ownership
 - `GET /users/:uid` — Public profile
 - `GET /me`, `PUT /me/profile` 🔒 — Read and edit your profile
-- `POST /uploads/signature` 🔒 — Sign an image upload to Cloudinary
+- `POST /uploads/group` or `/uploads/avatar` 🔒 — Upload a JPG, PNG or WebP image (up to 4 MB) to Cloudinary
 - `PUT /me` 🔒 — Save the signed-in account and claim older groups with its verified email
 - `GET /me/groups` 🔒 — List the groups you belong to, with your role
 

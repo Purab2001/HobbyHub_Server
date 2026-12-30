@@ -5,7 +5,7 @@ const { HttpError } = require('../errors');
 const { publish } = require('../publish');
 const CATEGORIES = require('../categories');
 const { parseId } = require('./groups');
-const { geocode } = require('./geocode');
+const geocoding = require('./geocode');
 const { notify } = require('./notifications');
 const { isTimeZone, toLocal, toUtc } = require('./time');
 
@@ -23,7 +23,12 @@ const eventInput = z.object({
     venue: z.string({ error: 'Venue is required' }).trim().min(1, 'Venue is required').max(200),
     startsAt: localTime,
     endsAt: localTime,
-    timezone: z.string().max(60).refine(isTimeZone, 'Unknown timezone'),
+    // Stored in its standard spelling, which the database needs for date filtering.
+    timezone: z
+        .string()
+        .max(60)
+        .refine(isTimeZone, 'Unknown timezone')
+        .transform((zone) => new Intl.DateTimeFormat('en', { timeZone: zone }).resolvedOptions().timeZone),
     capacity: z.coerce.number({ error: 'Enter a number' }).int('Enter a whole number').min(1).max(10000),
 });
 
@@ -118,7 +123,7 @@ const createEvent = async (user, groupIdText, body) => {
     await assertCanManage(groupId, user);
 
     const input = toDocument(body);
-    const location = await geocode(input.venue);
+    const location = await geocoding.geocode(input.venue);
     const now = new Date();
     const event = {
         ...input,
@@ -134,7 +139,19 @@ const createEvent = async (user, groupIdText, body) => {
         createdAt: now,
         updatedAt: now,
     };
-    await events().insertOne(event);
+    await transaction(async (session) => {
+        // Writing to the group makes this and a deletion of the group take turns.
+        const current = await db
+            .collection('groups')
+            .findOneAndUpdate({ _id: groupId }, { $inc: { eventWrites: 1 } }, { returnDocument: 'after', session });
+        if (!current) throw new HttpError(404, 'Group not found');
+        Object.assign(event, {
+            groupName: current.groupName,
+            category: current.category,
+            imageUrl: current.imageUrl || '',
+        });
+        await events().insertOne(event, { session });
+    });
 
     const members = await db.collection('memberships').find({ groupId, uid: { $ne: user.uid } }).toArray();
     await notify(
@@ -152,7 +169,7 @@ const updateEvent = async (user, id, body) => {
 
     const input = toDocument(body);
     const venueChanged = input.venue !== current.venue;
-    const location = venueChanged ? await geocode(input.venue) : current.location;
+    const location = venueChanged ? await geocoding.geocode(input.venue) : current.location;
 
     let updated;
     let promoted = [];
@@ -222,9 +239,11 @@ const rsvp = async (user, id) => {
         await transaction(async (session) => {
             const event = await findEvent(id, session);
             assertOpen(event);
-            if (!(await roleIn(event.groupId, user.uid, session))) {
-                throw new HttpError(403, 'Join the group to RSVP');
-            }
+            // Writing to the membership makes this and being removed take turns.
+            const member = await db
+                .collection('memberships')
+                .updateOne({ groupId: event.groupId, uid: user.uid }, { $inc: { rsvpWrites: 1 } }, { session });
+            if (!member.matchedCount) throw new HttpError(403, 'Join the group to RSVP');
             // Taking a place and checking there is one happen in a single update.
             const room = await events().updateOne(
                 { _id: eventId, $expr: { $lt: ['$goingCount', '$capacity'] } },
@@ -265,17 +284,24 @@ const cancelRsvp = async (user, id) => {
 };
 
 // Someone who is no longer a member gives up their places at coming events.
-const releaseGroupRsvps = async (groupId, uid) => {
-    const upcoming = await events().find({ groupId, endsAt: { $gt: new Date() } }).toArray();
+// Runs inside the transaction that removes them.
+const releaseGroupRsvps = async (groupId, uid, session) => {
+    const upcoming = await events().find({ groupId, endsAt: { $gt: new Date() } }, { session }).toArray();
+    const released = [];
     for (const event of upcoming) {
-        let promoted;
-        await transaction(async (session) => {
-            promoted = await releaseRsvp(event._id, uid, session);
-        });
-        if (!promoted) continue;
-        const current = await events().findOne({ _id: event._id });
-        await notifyPromoted(current, promoted);
-        announce(current);
+        const promoted = await releaseRsvp(event._id, uid, session);
+        if (promoted) released.push({ eventId: event._id, promoted });
+    }
+    return released;
+};
+
+// Tells people about those places, once the removal is saved.
+const announceReleased = async (released) => {
+    for (const { eventId, promoted } of released) {
+        const event = await events().findOne({ _id: eventId });
+        if (!event) continue;
+        await notifyPromoted(event, promoted);
+        announce(event);
     }
 };
 
@@ -321,10 +347,9 @@ const discoverEvents = async (query) => {
     const filter = { status: 'scheduled', endsAt: { $gt: now } };
     if (category) filter.category = category;
     if (from || to) {
-        filter.startsAt = {
-            ...(from && { $gte: new Date(`${from}T00:00:00Z`) }),
-            ...(to && { $lte: new Date(`${to}T23:59:59Z`) }),
-        };
+        // The calendar day where the event happens, not the day in UTC.
+        const day = { $dateToString: { format: '%Y-%m-%d', date: '$startsAt', timezone: '$timezone' } };
+        filter.$expr = { $and: [...(from ? [{ $gte: [day, from] }] : []), ...(to ? [{ $lte: [day, to] }] : [])] };
     }
     const near = lat !== undefined && lng !== undefined ? [lng, lat] : null;
     if (near) filter.location = { $geoWithin: { $centerSphere: [near, radius / EARTH_KM] } };
@@ -396,6 +421,7 @@ module.exports = {
     rsvp,
     cancelRsvp,
     releaseGroupRsvps,
+    announceReleased,
     listAttendees,
     discoverEvents,
     listGroupEvents,

@@ -1,4 +1,5 @@
-import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
+import { v2 as cloudinary } from 'cloudinary';
 import { createRequire } from 'node:module';
 import { client, db, ensureIndexes, makeApi, resetDb, validGroup } from './helpers.mjs';
 
@@ -36,18 +37,29 @@ it('lists an older group for its owner once claimed, counted once', async () => 
     expect(body.items[0]).toMatchObject({ role: 'owner', memberCount: 1 });
 });
 
+const image = (kind, as, size = 10) =>
+    api('post', `/uploads/${kind}`, as).set('Content-Type', 'image/png').send(Buffer.alloc(size, 1));
+
 it('keeps uploads off without Cloudinary keys', async () => {
     Object.assign(config.cloudinary, { cloudName: '', apiKey: '', apiSecret: '' });
-    const res = await api('post', '/uploads/signature', 'ana').send({ kind: 'group' }).expect(503);
+    const res = await image('group', 'ana').expect(503);
     expect(res.body.message).toContain('image link');
 });
 
-it('signs uploads into the user’s own folder without revealing the secret', async () => {
+it('uploads into the user’s own folder and refuses large files', async () => {
     Object.assign(config.cloudinary, { cloudName: 'demo', apiKey: 'key', apiSecret: 'top-secret' });
-    await api('post', '/uploads/signature').send({ kind: 'group' }).expect(401);
-    await api('post', '/uploads/signature', 'ana').send({ kind: 'video' }).expect(400);
-    const res = await api('post', '/uploads/signature', 'ana').send({ kind: 'avatar', folder: 'elsewhere' }).expect(200);
-    expect(res.body.fields).toMatchObject({ folder: 'hobbyhub/avatars/ana', allowed_formats: 'jpg,jpeg,png,webp' });
-    expect(res.body.fields.signature).toMatch(/^[a-f\d]{40}$/);
+    const upload = vi.spyOn(cloudinary.uploader, 'upload_stream').mockImplementation((options, done) => ({
+        end: () => done(null, { secure_url: `https://img.test/${options.folder}.png` }),
+    }));
+
+    await image('group').expect(401);
+    await image('video', 'ana').expect(400);
+    await api('post', '/uploads/group', 'ana').set('Content-Type', 'image/gif').send(Buffer.alloc(10)).expect(400);
+    await image('group', 'ana', 4 * 1024 * 1024 + 1).expect(413);
+    expect(upload).not.toHaveBeenCalled();
+
+    const res = await image('avatar', 'ana').expect(201);
+    expect(res.body).toEqual({ url: 'https://img.test/hobbyhub/avatars/ana.png' });
     expect(res.text).not.toContain('top-secret');
+    upload.mockRestore();
 });

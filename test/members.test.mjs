@@ -44,10 +44,10 @@ describe('joining and leaving', () => {
         expect(await db.collection('memberships').countDocuments()).toBe(2);
     });
 
-    it('refuses groups whose start date has passed', async () => {
+    it('still lets people join after the start date', async () => {
         await db.collection('groups').updateOne({}, { $set: { startDate: '2020-01-01' } });
-        await join('ben').expect(409);
-        expect(await count()).toBe(1);
+        await join('ben').expect(201);
+        expect(await count()).toBe(2);
     });
 
     it('stops the owner leaving, and the limit dropping below the member count', async () => {

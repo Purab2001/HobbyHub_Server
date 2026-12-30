@@ -1,5 +1,8 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { createRequire } from 'node:module';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import time from '../src/services/time.js';
+// The same copy of the module that the app loads, so it can be replaced below.
+const geocoding = createRequire(import.meta.url)('../src/services/geocode.js');
 import { client, db, ensureIndexes, makeApi, resetDb, validGroup } from './helpers.mjs';
 
 const api = makeApi();
@@ -135,4 +138,33 @@ it('removes events and replies with the group', async () => {
     await api('delete', `/groups/${groupId}`, 'ana').expect(204);
     expect(await db.collection('events').countDocuments()).toBe(0);
     expect(await db.collection('rsvps').countDocuments()).toBe(0);
+});
+
+it('filters by the day where the event happens', async () => {
+    // 05:00 in Dhaka is still the previous day in UTC.
+    await create({ startsAt: `${day(10)}T05:00`, endsAt: `${day(10)}T07:00`, timezone: 'asia/dhaka' });
+    const total = async (query) => (await api('get', `/events?${query}`).expect(200)).body.total;
+    expect(await total(`from=${day(10)}&to=${day(10)}`)).toBe(1);
+    expect(await total(`to=${day(9)}`)).toBe(0);
+    expect(await total(`from=${day(11)}`)).toBe(0);
+});
+
+it('saves no event if the group is deleted during the address lookup', async () => {
+    const lookup = vi.spyOn(geocoding, 'geocode').mockImplementationOnce(async () => {
+        await api('delete', `/groups/${groupId}`, 'ana').expect(204);
+        return null;
+    });
+    await api('post', `/groups/${groupId}/events`, 'ana').send(valid()).expect(404);
+    expect(await db.collection('events').countDocuments()).toBe(0);
+    lookup.mockRestore();
+});
+
+it('leaves no place behind when an RSVP and a removal happen together', async () => {
+    for (let round = 0; round < 8; round += 1) {
+        const { _id } = await create();
+        await Promise.all([rsvp('ben', _id), api('delete', `/groups/${groupId}/members/ben`, 'ana')]);
+        expect(await db.collection('rsvps').countDocuments({ uid: 'ben' })).toBe(0);
+        expect((await api('get', `/events/${_id}`)).body.goingCount).toBe(0);
+        await api('post', `/groups/${groupId}/membership`, 'ben').expect(201);
+    }
 });
