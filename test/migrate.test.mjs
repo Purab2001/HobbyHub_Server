@@ -37,3 +37,13 @@ it('adds the owner as a member of groups that already have one', async () => {
     expect(await db.collection('memberships').find().toArray()).toMatchObject([{ uid: 'ana', role: 'owner' }]);
     expect((await db.collection('groups').findOne({ groupName: 'C' })).memberCount).toBe(1);
 });
+
+it('fills a missing location from the old meeting location field', async () => {
+    await db.collection('groups').insertMany([
+        { groupName: 'D', category: 'Hiking', maxMembers: 5, meetingLocation: ' Komlapur ' },
+        { groupName: 'E', category: 'Hiking', maxMembers: 5, location: 'Khulna', meetingLocation: 'Dhaka' },
+    ]);
+    await migrateGroups(db, { apply: true });
+    expect((await db.collection('groups').findOne({ groupName: 'D' })).location).toBe('Komlapur');
+    expect((await db.collection('groups').findOne({ groupName: 'E' })).location).toBe('Khulna');
+});

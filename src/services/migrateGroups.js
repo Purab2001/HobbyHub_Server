@@ -26,6 +26,10 @@ const migrateGroups = async (db, { apply = false } = {}) => {
         const category = normalizeCategory(group.category);
         if (category !== group.category) set.category = category;
 
+        // The oldest groups saved their place under a different name.
+        const meetingLocation = String(group.meetingLocation ?? '').trim();
+        if (!group.location && meetingLocation) set.location = meetingLocation.slice(0, 120);
+
         if (!Number.isInteger(group.maxMembers)) {
             const maxMembers = Number.parseInt(group.maxMembers, 10);
             if (maxMembers > 0) set.maxMembers = maxMembers;
